@@ -1,141 +1,202 @@
-"""Multi-modal entity extraction from text, images, and structured data."""
+"""Multi-modal entity extraction module.
 
-from typing import List, Dict, Any, Union
-from datetime import datetime
-import re
+Provides unified interface for extracting entities from various data modalities
+including text, structured data, and temporal sequences.
+"""
+
+import logging
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Union
 
-from ..core.graph import Entity
+import numpy as np
+from transformers import AutoTokenizer, AutoModel
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Entity:
+    """Represents an extracted entity with metadata."""
+    
+    id: str
+    label: str
+    entity_type: str
+    confidence: float
+    attributes: Dict[str, Any]
+    source_modality: str
+    position: Optional[Dict[str, Union[int, float]]] = None
+    
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert entity to dictionary representation."""
+        return {
+            'id': self.id,
+            'label': self.label,
+            'type': self.entity_type,
+            'confidence': self.confidence,
+            'attributes': self.attributes,
+            'source_modality': self.source_modality,
+            'position': self.position
+        }
 
 
 class BaseExtractor(ABC):
-    """Abstract base class for data extractors."""
+    """Abstract base class for entity extractors."""
     
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.confidence_threshold = config.get('confidence_threshold', 0.5)
+        
     @abstractmethod
     def extract(self, data: Any) -> List[Entity]:
-        """Extract entities from input data."""
+        """Extract entities from input data.
+        
+        Args:
+            data: Input data to extract entities from
+            
+        Returns:
+            List of extracted entities
+        """
         pass
 
 
 class TextExtractor(BaseExtractor):
-    """Extract entities from text using rule-based and pattern matching."""
+    """Extracts named entities from text using transformer models."""
     
-    def __init__(self):
-        # Simple patterns for demonstration - would use NER models in production
-        self.patterns = {
-            'PERSON': r'\b[A-Z][a-z]+ [A-Z][a-z]+\b',
-            'ORGANIZATION': r'\b[A-Z][a-z]+(?: [A-Z][a-z]+)* (?:Inc|Corp|Ltd|LLC)\b',
-            'LOCATION': r'\b[A-Z][a-z]+(?: [A-Z][a-z]+)*,? [A-Z]{2}\b',
-            'EMAIL': r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',
-            'PHONE': r'\b\d{3}-\d{3}-\d{4}\b'
-        }
-    
-    def extract(self, text: str) -> List[Entity]:
-        """Extract entities from text using pattern matching."""
-        entities = []
+    def __init__(self, config: Dict[str, Any]):
+        super().__init__(config)
+        model_name = config.get('model_name', 'bert-base-uncased')
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.model = AutoModel.from_pretrained(model_name)
         
-        for entity_type, pattern in self.patterns.items():
-            matches = re.finditer(pattern, text)
-            for match in matches:
-                entity_text = match.group()
+    def extract(self, text: str) -> List[Entity]:
+        """Extract entities from text.
+        
+        Args:
+            text: Input text string
+            
+        Returns:
+            List of extracted text entities
+        """
+        if not isinstance(text, str):
+            raise ValueError("TextExtractor expects string input")
+            
+        # Tokenize and encode text
+        inputs = self.tokenizer(text, return_tensors='pt', 
+                               truncation=True, padding=True)
+        
+        # Simple entity extraction (placeholder for NER)
+        # In practice, this would use a proper NER model
+        tokens = self.tokenizer.convert_ids_to_tokens(inputs['input_ids'][0])
+        
+        entities = []
+        for i, token in enumerate(tokens):
+            if token.startswith('##'):
+                continue
+            if len(token) > 3 and token.isalpha():
                 entity = Entity(
-                    id=f"{entity_type}_{hash(entity_text) % 10000}",
-                    type=entity_type,
-                    properties={'text': entity_text, 'context': text[max(0, match.start()-50):match.end()+50]},
-                    confidence=0.8,  # Simple confidence score
-                    timestamp=datetime.now(),
-                    modality='text'
+                    id=f"text_entity_{i}",
+                    label=token,
+                    entity_type="TERM",
+                    confidence=0.8,  # Placeholder confidence
+                    attributes={'token_position': i},
+                    source_modality="text",
+                    position={'start': i, 'end': i + 1}
                 )
                 entities.append(entity)
-        
-        return entities
+                
+        return [e for e in entities if e.confidence >= self.confidence_threshold]
 
 
-class ImageExtractor(BaseExtractor):
-    """Extract entities from images (placeholder for computer vision models)."""
+class StructuredExtractor(BaseExtractor):
+    """Extracts entities from structured data like JSON, CSV, etc."""
     
-    def extract(self, image_path: str) -> List[Entity]:
-        """Extract entities from image data."""
-        # Placeholder - would integrate with CV models like CLIP, YOLO, etc.
+    def extract(self, data: Dict[str, Any]) -> List[Entity]:
+        """Extract entities from structured data.
+        
+        Args:
+            data: Dictionary containing structured data
+            
+        Returns:
+            List of extracted structured entities
+        """
+        if not isinstance(data, dict):
+            raise ValueError("StructuredExtractor expects dictionary input")
+            
         entities = []
         
-        # Mock extraction for demonstration
-        mock_objects = ['person', 'car', 'building', 'tree']
-        for i, obj_type in enumerate(mock_objects):
-            entity = Entity(
-                id=f"IMAGE_{obj_type}_{hash(image_path) % 10000}_{i}",
-                type='VISUAL_OBJECT',
-                properties={
-                    'object_type': obj_type,
-                    'source_image': image_path,
-                    'bounding_box': [100, 100, 200, 200]  # Mock coordinates
-                },
-                confidence=0.7,
-                timestamp=datetime.now(),
-                modality='image'
-            )
-            entities.append(entity)
-        
-        return entities
-
-
-class StructuredDataExtractor(BaseExtractor):
-    """Extract entities from structured data sources like databases or JSON."""
-    
-    def extract(self, data: Union[Dict, List[Dict]]) -> List[Entity]:
-        """Extract entities from structured data."""
-        entities = []
-        
-        if isinstance(data, dict):
-            data = [data]
-        
-        for i, record in enumerate(data):
-            # Create entity for each record
-            entity = Entity(
-                id=f"STRUCT_{hash(str(record)) % 10000}_{i}",
-                type='STRUCTURED_RECORD',
-                properties=record,
-                confidence=1.0,  # High confidence for structured data
-                timestamp=datetime.now(),
-                modality='structured'
-            )
-            entities.append(entity)
-        
-        return entities
+        def _extract_recursive(obj: Any, path: str = "") -> None:
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    current_path = f"{path}.{key}" if path else key
+                    
+                    # Create entity for the key-value pair
+                    if isinstance(value, (str, int, float, bool)):
+                        entity = Entity(
+                            id=f"struct_entity_{len(entities)}",
+                            label=str(value),
+                            entity_type="ATTRIBUTE",
+                            confidence=1.0,
+                            attributes={
+                                'key': key,
+                                'path': current_path,
+                                'data_type': type(value).__name__
+                            },
+                            source_modality="structured"
+                        )
+                        entities.append(entity)
+                    else:
+                        _extract_recursive(value, current_path)
+            elif isinstance(obj, list):
+                for i, item in enumerate(obj):
+                    _extract_recursive(item, f"{path}[{i}]")
+                    
+        _extract_recursive(data)
+        return [e for e in entities if e.confidence >= self.confidence_threshold]
 
 
 class MultiModalExtractor:
-    """Main extractor that handles multiple data modalities."""
+    """Main interface for multi-modal entity extraction."""
     
-    def __init__(self):
-        self.text_extractor = TextExtractor()
-        self.image_extractor = ImageExtractor()
-        self.structured_extractor = StructuredDataExtractor()
-    
-    def extract_from_text(self, text: str) -> List[Entity]:
-        """Extract entities from text."""
-        return self.text_extractor.extract(text)
-    
-    def extract_from_image(self, image_path: str) -> List[Entity]:
-        """Extract entities from image."""
-        return self.image_extractor.extract(image_path)
-    
-    def extract_from_structured(self, data: Union[Dict, List[Dict]]) -> List[Entity]:
-        """Extract entities from structured data."""
-        return self.structured_extractor.extract(data)
-    
-    def extract_from_mixed(self, data_sources: Dict[str, Any]) -> List[Entity]:
-        """Extract entities from multiple data sources."""
+    def __init__(self, config: Dict[str, Any]):
+        self.config = config
+        self.extractors = {
+            'text': TextExtractor(config.get('text', {})),
+            'structured': StructuredExtractor(config.get('structured', {}))
+        }
+        
+    def extract_entities(self, data: Dict[str, Any]) -> List[Entity]:
+        """Extract entities from multi-modal data.
+        
+        Args:
+            data: Dictionary with modality-specific data
+            
+        Returns:
+            Combined list of entities from all modalities
+        """
         all_entities = []
         
-        if 'text' in data_sources:
-            all_entities.extend(self.extract_from_text(data_sources['text']))
+        for modality, extractor in self.extractors.items():
+            if modality in data:
+                try:
+                    entities = extractor.extract(data[modality])
+                    all_entities.extend(entities)
+                    logger.info(f"Extracted {len(entities)} entities from {modality}")
+                except Exception as e:
+                    logger.error(f"Error extracting from {modality}: {e}")
+                    
+        return self._deduplicate_entities(all_entities)
+    
+    def _deduplicate_entities(self, entities: List[Entity]) -> List[Entity]:
+        """Remove duplicate entities based on label and type."""
+        seen = set()
+        unique_entities = []
         
-        if 'images' in data_sources:
-            for image_path in data_sources['images']:
-                all_entities.extend(self.extract_from_image(image_path))
-        
-        if 'structured' in data_sources:
-            all_entities.extend(self.extract_from_structured(data_sources['structured']))
-        
-        return all_entities
+        for entity in entities:
+            key = (entity.label.lower(), entity.entity_type)
+            if key not in seen:
+                seen.add(key)
+                unique_entities.append(entity)
+                
+        return unique_entities
