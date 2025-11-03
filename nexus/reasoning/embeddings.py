@@ -1,163 +1,194 @@
-"""Dynamic graph embedding with temporal awareness."""
+"""Graph embedding operations with temporal awareness."""
 
+import logging
+import weakref
 from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
-from datetime import datetime, timedelta
+from contextlib import contextmanager
+import gc
+
+logger = logging.getLogger(__name__)
 
 
-class DynamicGraphEmbedder:
-    """Dynamic graph embedding system with temporal evolution support."""
+class EmbeddingManager:
+    """Manages graph embeddings with memory optimization."""
     
-    def __init__(self, embedding_dim: int = 128, decay_factor: float = 0.95):
-        """Initialize dynamic graph embedder.
-        
-        Args:
-            embedding_dim: Dimensionality of embeddings
-            decay_factor: Temporal decay factor for embedding updates
-        """
+    def __init__(self, embedding_dim: int = 256, max_cache_size: int = 1000):
         self.embedding_dim = embedding_dim
-        self.decay_factor = decay_factor
-        self.embeddings: Dict[str, np.ndarray] = {}
-        self.last_update: Dict[str, datetime] = {}
-        self.embedding_history: Dict[str, List[Tuple[datetime, np.ndarray]]] = {}
-    
-    def get_embedding(self, entity_id: str, timestamp: Optional[datetime] = None) -> np.ndarray:
-        """Get embedding for an entity at a specific time.
+        self.max_cache_size = max_cache_size
+        self._embeddings: Dict[str, np.ndarray] = {}
+        self._temporal_embeddings: Dict[str, Dict[str, np.ndarray]] = {}
+        self._usage_count: Dict[str, int] = {}
+        self._cached_similarities: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
         
-        Args:
-            entity_id: The entity identifier
-            timestamp: Optional timestamp for temporal embedding
+    def create_embedding(self, entity_id: str, features: Dict[str, Any]) -> np.ndarray:
+        """Create embedding for an entity with automatic cleanup."""
+        try:
+            # Clean cache if approaching memory limit
+            if len(self._embeddings) >= self.max_cache_size:
+                self._cleanup_least_used()
+                
+            # Generate embedding vector
+            embedding = self._generate_embedding_vector(features)
             
-        Returns:
-            The entity embedding vector
-        """
-        if entity_id not in self.embeddings:
-            # Initialize random embedding
-            self.embeddings[entity_id] = np.random.normal(
-                0, 0.1, size=self.embedding_dim
-            )
-            self.last_update[entity_id] = timestamp or datetime.now()
+            # Store with proper memory management
+            self._embeddings[entity_id] = embedding.copy()  # Ensure separate copy
+            self._usage_count[entity_id] = 1
+            
+            logger.debug(f"Created embedding for entity {entity_id}")
+            return embedding
+            
+        except Exception as e:
+            logger.error(f"Failed to create embedding for {entity_id}: {e}")
+            raise
+            
+    def get_embedding(self, entity_id: str) -> Optional[np.ndarray]:
+        """Retrieve embedding with usage tracking."""
+        if entity_id in self._embeddings:
+            self._usage_count[entity_id] += 1
+            return self._embeddings[entity_id].copy()  # Return copy to prevent modification
+        return None
         
-        embedding = self.embeddings[entity_id].copy()
-        
-        # Apply temporal decay if timestamp is provided
-        if timestamp and entity_id in self.last_update:
-            time_diff = (timestamp - self.last_update[entity_id]).total_seconds()
-            decay = self.decay_factor ** (time_diff / 86400)  # Daily decay
-            embedding *= decay
+    def update_temporal_embedding(self, entity_id: str, timestamp: str, 
+                                features: Dict[str, Any]) -> np.ndarray:
+        """Update temporal embedding with memory cleanup."""
+        if entity_id not in self._temporal_embeddings:
+            self._temporal_embeddings[entity_id] = {}
+            
+        # Clean old temporal embeddings if too many
+        if len(self._temporal_embeddings[entity_id]) > 10:
+            oldest_key = min(self._temporal_embeddings[entity_id].keys())
+            del self._temporal_embeddings[entity_id][oldest_key]
+            
+        embedding = self._generate_embedding_vector(features)
+        self._temporal_embeddings[entity_id][timestamp] = embedding
         
         return embedding
-    
-    def update_embedding(
-        self, 
-        entity_id: str, 
-        context_entities: List[str],
-        timestamp: Optional[datetime] = None,
-        learning_rate: float = 0.01
-    ) -> None:
-        """Update entity embedding based on context.
         
-        Args:
-            entity_id: The entity to update
-            context_entities: List of related entities
-            timestamp: Timestamp of the update
-            learning_rate: Learning rate for embedding updates
-        """
-        current_time = timestamp or datetime.now()
-        current_embedding = self.get_embedding(entity_id, current_time)
+    def compute_similarity(self, entity1_id: str, entity2_id: str) -> float:
+        """Compute similarity with caching and cleanup."""
+        cache_key = f"{entity1_id}_{entity2_id}"
         
-        # Store historical embedding
-        if entity_id not in self.embedding_history:
-            self.embedding_history[entity_id] = []
-        self.embedding_history[entity_id].append((current_time, current_embedding.copy()))
-        
-        # Compute context embedding
-        if context_entities:
-            context_embeddings = [
-                self.get_embedding(ctx_id, current_time) 
-                for ctx_id in context_entities
-            ]
-            context_mean = np.mean(context_embeddings, axis=0)
+        # Check cache first
+        if cache_key in self._cached_similarities:
+            return self._cached_similarities[cache_key]
             
-            # Update embedding towards context
-            update = learning_rate * (context_mean - current_embedding)
-            self.embeddings[entity_id] = current_embedding + update
+        emb1 = self.get_embedding(entity1_id)
+        emb2 = self.get_embedding(entity2_id)
         
-        self.last_update[entity_id] = current_time
-    
-    def compute_similarity(
-        self, 
-        entity1: str, 
-        entity2: str,
-        timestamp: Optional[datetime] = None
-    ) -> float:
-        """Compute similarity between two entities.
-        
-        Args:
-            entity1: First entity ID
-            entity2: Second entity ID
-            timestamp: Optional timestamp for temporal similarity
-            
-        Returns:
-            Cosine similarity between embeddings
-        """
-        emb1 = self.get_embedding(entity1, timestamp)
-        emb2 = self.get_embedding(entity2, timestamp)
-        
-        # Cosine similarity
-        norm1 = np.linalg.norm(emb1)
-        norm2 = np.linalg.norm(emb2)
-        
-        if norm1 == 0 or norm2 == 0:
+        if emb1 is None or emb2 is None:
             return 0.0
-        
-        return np.dot(emb1, emb2) / (norm1 * norm2)
-    
-    def get_temporal_evolution(
-        self, 
-        entity_id: str, 
-        window_size: int = 10
-    ) -> List[Tuple[datetime, np.ndarray]]:
-        """Get temporal evolution of entity embeddings.
-        
-        Args:
-            entity_id: Entity identifier
-            window_size: Maximum number of historical embeddings to return
             
-        Returns:
-            List of (timestamp, embedding) tuples
-        """
-        if entity_id not in self.embedding_history:
-            return []
+        # Compute cosine similarity
+        similarity = float(np.dot(emb1, emb2) / (np.linalg.norm(emb1) * np.linalg.norm(emb2)))
         
-        history = self.embedding_history[entity_id]
-        return history[-window_size:]
-    
-    def cluster_entities(
-        self, 
-        entity_ids: List[str],
-        timestamp: Optional[datetime] = None,
-        n_clusters: int = 5
-    ) -> Dict[int, List[str]]:
-        """Cluster entities based on their embeddings.
+        # Cache result (WeakValueDictionary will auto-cleanup)
+        self._cached_similarities[cache_key] = similarity
         
-        Args:
-            entity_ids: List of entities to cluster
-            timestamp: Optional timestamp for embeddings
-            n_clusters: Number of clusters to create
+        return similarity
+        
+    def _generate_embedding_vector(self, features: Dict[str, Any]) -> np.ndarray:
+        """Generate embedding vector from features."""
+        # Simple feature hashing for demonstration
+        feature_str = str(sorted(features.items()))
+        np.random.seed(hash(feature_str) % (2**32))
+        embedding = np.random.normal(0, 1, self.embedding_dim)
+        return embedding / np.linalg.norm(embedding)  # Normalize
+        
+    def _cleanup_least_used(self, cleanup_ratio: float = 0.2):
+        """Clean up least used embeddings to free memory."""
+        cleanup_count = int(len(self._embeddings) * cleanup_ratio)
+        if cleanup_count == 0:
+            return
             
-        Returns:
-            Dictionary mapping cluster IDs to entity lists
-        """
-        embeddings = np.array([
-            self.get_embedding(eid, timestamp) for eid in entity_ids
-        ])
+        # Sort by usage count and remove least used
+        sorted_entities = sorted(self._usage_count.items(), key=lambda x: x[1])
         
-        # Simple k-means clustering (in practice, could use sklearn)
-        # For now, return random clusters as placeholder
-        clusters = {i: [] for i in range(n_clusters)}
-        for i, entity_id in enumerate(entity_ids):
-            cluster_id = i % n_clusters
-            clusters[cluster_id].append(entity_id)
+        for entity_id, _ in sorted_entities[:cleanup_count]:
+            if entity_id in self._embeddings:
+                del self._embeddings[entity_id]
+            if entity_id in self._usage_count:
+                del self._usage_count[entity_id]
+            if entity_id in self._temporal_embeddings:
+                del self._temporal_embeddings[entity_id]
+                
+        # Force garbage collection
+        gc.collect()
         
-        return clusters
+        logger.info(f"Cleaned up {cleanup_count} embeddings to free memory")
+        
+    @contextmanager
+    def batch_embedding_context(self):
+        """Context manager for batch operations with cleanup."""
+        initial_cache_size = len(self._embeddings)
+        try:
+            yield self
+        finally:
+            # Clean up any temporary embeddings created during batch
+            current_size = len(self._embeddings)
+            if current_size > initial_cache_size * 1.5:  # If cache grew significantly
+                self._cleanup_least_used(0.3)
+                
+    def clear_cache(self):
+        """Clear all cached embeddings and free memory."""
+        self._embeddings.clear()
+        self._temporal_embeddings.clear()
+        self._usage_count.clear()
+        self._cached_similarities.clear()
+        gc.collect()
+        logger.info("Cleared all embedding caches")
+        
+    def get_memory_stats(self) -> Dict[str, int]:
+        """Get current memory usage statistics."""
+        return {
+            'total_embeddings': len(self._embeddings),
+            'temporal_entities': len(self._temporal_embeddings),
+            'cached_similarities': len(self._cached_similarities),
+            'embedding_dim': self.embedding_dim
+        }
+
+
+class TemporalEmbeddingProcessor:
+    """Processes temporal aspects of embeddings with proper cleanup."""
+    
+    def __init__(self, embedding_manager: EmbeddingManager):
+        self.embedding_manager = embedding_manager
+        self._temporal_cache: Dict[str, List[Tuple[str, np.ndarray]]] = {}
+        
+    def process_temporal_sequence(self, entity_id: str, 
+                                temporal_features: List[Tuple[str, Dict[str, Any]]]) -> List[np.ndarray]:
+        """Process temporal sequence with memory management."""
+        embeddings = []
+        
+        try:
+            for timestamp, features in temporal_features:
+                embedding = self.embedding_manager.update_temporal_embedding(
+                    entity_id, timestamp, features
+                )
+                embeddings.append(embedding)
+                
+            # Cache the sequence but limit size
+            if entity_id not in self._temporal_cache:
+                self._temporal_cache[entity_id] = []
+                
+            # Keep only recent sequences
+            if len(self._temporal_cache[entity_id]) > 5:
+                self._temporal_cache[entity_id] = self._temporal_cache[entity_id][-5:]
+                
+            return embeddings
+            
+        except Exception as e:
+            logger.error(f"Error processing temporal sequence for {entity_id}: {e}")
+            # Clean up partial results
+            self._cleanup_entity_cache(entity_id)
+            raise
+            
+    def _cleanup_entity_cache(self, entity_id: str):
+        """Clean up cache for specific entity."""
+        if entity_id in self._temporal_cache:
+            del self._temporal_cache[entity_id]
+            
+    def __del__(self):
+        """Cleanup on destruction."""
+        if hasattr(self, '_temporal_cache'):
+            self._temporal_cache.clear()
