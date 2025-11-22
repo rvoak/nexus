@@ -1,6 +1,22 @@
-"""Utility functions and helpers for nexus system."""
+"""Nexus utility modules."""
 
-from .text_processing import TextProcessor
-from .graph_utils import GraphUtils
+from .performance import PerformanceProfiler, profile_execution
+from .validation import (
+    ValidationError,
+    EntityValidator,
+    QueryValidator,
+    ConfigValidator,
+    safe_cast,
+    validate_timestamp,
+)
 
-__all__ = ["TextProcessor", "GraphUtils"]
+__all__ = [
+    'PerformanceProfiler',
+    'profile_execution',
+    'ValidationError',
+    'EntityValidator',
+    'QueryValidator',
+    'ConfigValidator',
+    'safe_cast',
+    'validate_timestamp',
+]
