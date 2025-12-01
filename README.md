@@ -4,4 +4,4 @@ Multi-modal knowledge graph construction and reasoning system combining LLMs wit
 
 ## Updates
 
-Commit 16
+Commit 18
